@@ -1,0 +1,3 @@
+# Windows toplu iş dosyaları (.bat) CRLF satır sonuyla kalmalı; LF olursa cmd
+# etiketleri (goto) bozulabilir. GitHub Desktop / ZIP indirmesi hep CRLF versin.
+*.bat text eol=crlf

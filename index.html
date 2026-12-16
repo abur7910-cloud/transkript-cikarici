@@ -1,0 +1,200 @@
+<!doctype html>
+<!-- Konuşmacılı Transkript: sayfanın iskeleti. Görünüm style.css'te,
+     davranış app.js'te. Ağır yapay zekâ işi worker.js'te (ayrı iş parçacığı). -->
+<html lang="tr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Konuşmacılı Transkript</title>
+    <meta name="description" content="Video ya da ses dosyasından konuşmacı etiketli transkript; her şey tarayıcında çalışır." />
+    <!-- Boş simge: tarayıcı olmayan favicon.ico'yu istemesin -->
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="style.css" />
+    <!-- Çok çekirdek için "cross-origin isolation" (yalıtım) ayarı.
+         İşlemcide birden çok çekirdek kullanmak paylaşılan bellek
+         (SharedArrayBuffer) ister; tarayıcı buna sadece sunucu özel başlıklar
+         (COOP/COEP) gönderirse izin verir. GitHub Pages bu başlıkları
+         gönderemediği için coi-serviceworker.js bir "service worker" kurar ve
+         başlıkları kendisi ekler. İlk ziyarette sayfa bu yüzden bir kez
+         kendiliğinden yenilenir. Olmazsa site tek çekirdekle çalışmaya devam eder.
+         Aşağıdaki küçük betik, coi-serviceworker.js'ten ÖNCE çalışıp onun
+         ayarlarını (window.coi) verir. -->
+    <script>
+      (function () {
+        // ?coi=0 ile açılırsa: service worker kurulmaz, kuruluysa kaldırılır
+        // (sorun çıkarsa denemek için "kapatma anahtarı").
+        var kapali = new URLSearchParams(location.search).get("coi") === "0";
+        // COEP "credentialless" başlığını Chromium tabanlı tarayıcılar
+        // (Chrome, Edge, Opera, Brave…) anlar. Safari, Firefox ve iOS/iPadOS'ta
+        // hiç denemeyiz: orada site bugünkü gibi tek çekirdekle çalışır.
+        var chromium = !!(window.chrome || navigator.userAgentData);
+        // iPhone/iPad'de her tarayıcı (Chrome ve Edge dahil) Apple'ın WebKit
+        // motorunu kullanır; orada da hiç denemeyiz. iPad'ler kendini Mac
+        // ("Macintosh") gibi tanıtabilir; dokunmatik ekranı (maxTouchPoints > 1)
+        // olan "Mac" iPad'dir.
+        var ios =
+          /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+          (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+        // Sonsuz yenileme döngüsüne karşı sayaç: yalıtım sağlanana kadar bu
+        // sekmede en fazla 3 kez kendiliğinden yenilenir. (Ör. geliştirici
+        // araçlarında "Bypass for network" açıksa service worker hiç devreye
+        // giremez; o zaman 3 denemeden sonra tek çekirdekle devam edilir.)
+        var SAYAC = "coi-yenileme";
+        var EN_FAZLA = 3;
+        function oku() {
+          try {
+            return Number(sessionStorage.getItem(SAYAC)) || 0;
+          } catch (e) {
+            return EN_FAZLA; // sessionStorage kapalıysa hiç yenileme
+          }
+        }
+        function yaz(n) {
+          try {
+            if (n) sessionStorage.setItem(SAYAC, String(n));
+            else sessionStorage.removeItem(SAYAC);
+          } catch (e) {
+            // Saklanamadı: oku() zaten yenilemeyi durdurur.
+          }
+        }
+        // Kapatma anahtarında, sayfa service worker'a bağlı olmasa bile
+        // (ör. Ctrl+Shift+R) bu klasördeki kaydı kaldır. Aynı adresteki başka
+        // projelerin kayıtlarına dokunmamak için sadece kendi kapsamımıza bakarız.
+        if (kapali && navigator.serviceWorker) {
+          var kapsam = new URL("./", location.href).href;
+          navigator.serviceWorker.getRegistrations().then(function (kayitlar) {
+            kayitlar.forEach(function (k) {
+              if (k.scope === kapsam) k.unregister();
+            });
+          });
+        }
+        // Yalıtım sağlandıysa sayaç sıfırlanır (sonraki sorunlarda yine denensin).
+        if (window.crossOriginIsolated) yaz(0);
+        window.coi = {
+          shouldRegister: function () {
+            return chromium && !ios && !kapali;
+          },
+          shouldDeregister: function () {
+            return kapali;
+          },
+          coepCredentialless: function () {
+            return true;
+          },
+          doReload: function () {
+            var n = oku();
+            if (n >= EN_FAZLA) return;
+            yaz(n + 1);
+            location.reload();
+          },
+          quiet: false,
+        };
+      })();
+    </script>
+    <script src="coi-serviceworker.js"></script>
+    <!-- type="module": app.js içinde import kullanabilmek için. Modüller sayfa
+         okunduktan sonra çalışır, bu yüzden aşağıdaki öğeler hazır olur. -->
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <header class="top">
+      <h1>Konuşmacılı Transkript</h1>
+      <p class="lead">Videonu ya da ses kaydını bırak; kim ne demiş, zamanıyla birlikte yazıya dökülsün.</p>
+    </header>
+
+    <main>
+      <!-- 1) Dosya seçimi ve ayarlar -->
+      <section class="card controls" aria-label="Dosya ve ayarlar">
+        <!-- Görünen kutu bir <label>: tıklayınca gizli dosya seçici açılır. -->
+        <label class="drop" id="drop" for="file">
+          <input id="file" class="visually-hidden" type="file" accept="video/*,audio/*" />
+          <span class="drop-title">Videoyu buraya sürükle ya da <u>seç</u></span>
+          <span class="drop-file" id="file-name">MP4, MP3, WAV, WebM…</span>
+        </label>
+
+        <div class="options">
+          <label class="field">
+            <span>Dil</span>
+            <select id="language">
+              <option value="turkish" selected>Türkçe</option>
+              <option value="english">İngilizce</option>
+              <option value="german">Almanca</option>
+              <option value="french">Fransızca</option>
+              <option value="arabic">Arapça</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Kalite</span>
+            <select id="quality">
+              <option value="fast">Hızlı</option>
+              <option value="balanced" selected>Dengeli</option>
+              <option value="best">En doğru (güçlü ekran kartı)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Kişi sayısı</span>
+            <select id="speakers">
+              <option value="" selected>Otomatik</option>
+              <option value="2">2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+              <option value="5">5</option>
+              <option value="6">6</option>
+            </select>
+          </label>
+          <button id="start" class="btn primary" type="button" disabled>Başlat</button>
+        </div>
+
+        <!-- İlerleme: aşama metni + çubuk + yüzde. Başta gizli. -->
+        <div class="progress" id="progress" hidden>
+          <div class="progress-row">
+            <span id="stage-text">Hazırlanıyor…</span>
+            <!-- Kalan süre ("~N dk kaldı") ve yüzde sağda yan yana -->
+            <span class="progress-side">
+              <span id="eta" class="eta" hidden></span>
+              <span id="percent" class="percent"></span>
+            </span>
+          </div>
+          <progress id="bar" max="1" value="0" aria-labelledby="stage-text"></progress>
+        </div>
+
+        <!-- Uyarı ve hata mesajları; ekran okuyucular değişince okur. -->
+        <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
+
+        <!-- Bu dosya için tarayıcıda saklanmış önceki (ya da yarım kalan) sonuç -->
+        <div id="saved" class="saved" role="status" hidden>
+          <span id="saved-text"></span>
+          <button id="saved-show" class="btn" type="button">Göster</button>
+        </div>
+      </section>
+
+      <!-- 2) Video ve transkript: geniş ekranda yan yana, dar ekranda video üstte -->
+      <div class="workspace">
+        <section class="card player" aria-label="Önizleme">
+          <video id="video" controls playsinline preload="metadata"></video>
+          <p class="hint" id="video-hint">Dosya seçince önizleme burada görünür.</p>
+        </section>
+
+        <section class="card transcript" aria-labelledby="transcript-title">
+          <h2 id="transcript-title">Transkript</h2>
+          <p class="hint" id="transcript-hint">Başlat'a basınca metin burada görünür. Bir satıra tıklayınca video o ana gider, bir ada tıklayınca adı değiştirebilirsin.</p>
+          <!-- Ara sonuç: metne dökme sürerken gelen konuşmacısız metin (soluk) -->
+          <div id="partial" class="partial" hidden>
+            <p id="partial-note" class="hint">Konuşmacılar en sonda belirlenecek.</p>
+            <p id="partial-text" class="partial-text"></p>
+          </div>
+          <ol id="segments" class="segments"></ol>
+          <div class="actions" id="actions" hidden>
+            <button id="copy" class="btn" type="button">Kopyala</button>
+            <button id="download-txt" class="btn" type="button">.txt indir</button>
+            <button id="download-srt" class="btn" type="button">.srt indir</button>
+            <!-- "Kopyalandı" bildirimi ekran okuyucular için (görünmez) -->
+            <span id="copy-status" class="visually-hidden" role="status" aria-live="polite"></span>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="foot">
+      <p>Dosyan bilgisayarından çıkmaz; her şey tarayıcında çalışır. <span id="device"></span></p>
+    </footer>
+  </body>
+</html>

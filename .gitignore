@@ -1,0 +1,7 @@
+.superpowers/
+node_modules/
+__pycache__/
+.pytest_cache/
+yerel-arac/.env
+yerel-arac/ciktilar/
+yerel-arac/.venv/

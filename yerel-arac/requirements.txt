@@ -1,0 +1,12 @@
+# Yerel aracın Python paketleri. Kurulum kur.bat ile yapılır.
+# PyTorch (torch + torchaudio) burada YOK: RTX 5070 için CUDA 12.8 sürümü gerekir ve
+# kur.bat onu ayrı olarak https://download.pytorch.org/whl/cu128 adresinden kurar.
+# (pyannote.audio 4.x torch>=2.8 ve torchaudio>=2.8 ister.)
+faster-whisper>=1.2,<1.3
+# av 19 decode_audio'nun kullandığı metadata_errors seçeneğini kaldırdı; faster-whisper 1.2.1
+# ses okurken TypeError verir. Bu yüzden 19'dan eski sürüm.
+# Alt sınır 16: daha eski av sürümleri bu araçla denenmedi.
+av>=16,<19
+pyannote.audio>=4.0,<5
+gradio>=6,<7
+python-dotenv>=1.0
