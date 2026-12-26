@@ -10,7 +10,9 @@ Bir video ya da ses dosyasını tarayıcıya bırakırsın; program konuşmayı 
 4. **Kümeleme** (`lib/cluster.js`): birbirine benzeyen ses izleri aynı kişiye gruplanır. Numaralar ilk konuşana göre verilir (`lib/align.js`).
 5. **Eşleme** (`lib/align.js`): her kelime, zamanı denk gelen konuşmacıya atanır; peş peşe aynı kişinin kelimeleri satırlara birleşir.
 
-Diğer dosyalar: `index.html` + `style.css` (arayüz), `app.js` (dosya seçme, ses çözme, ekrana yazdırma, indirme), `lib/format.js` (zaman ve `.srt` biçimi), `lib/audio-helpers.js` (ses yardımcıları), `test/` (testler).
+Diğer dosyalar: `index.html` + `style.css` (arayüz), `app.js` (dosya seçme, ses çözme, ekrana yazdırma, indirme), `lib/wave.js` (ses dalgasının hesabı), `lib/ornek.js` (açılıştaki örnek sonuç), `lib/format.js` (zaman ve `.srt` biçimi), `lib/audio-helpers.js` (ses yardımcıları), `lib/store.js` (sonucu tarayıcıda saklama), `test/` (testler).
+
+**Ses dalgası:** İş sürerken soldan sağa koyulaşır, bitince her yeri o an konuşan kişinin rengine boyanır. Dalgaya tıklayınca video o ana gider.
 
 Modeller ve kütüphane internetten (jsDelivr ve Hugging Face) indirilir; bu yüzden ilk çalıştırmada internet gerekir.
 
@@ -31,9 +33,11 @@ Saatlerce süren ders/toplantı kayıtları tarayıcıda çok yavaş işlenir. N
 
 ## Yerelde çalıştırma
 
-`index.html` dosyasına çift tıklayıp açmak **çalışmaz**. Sebep: model işlemleri bir "module worker" içinde yürür ve tarayıcılar bunu `file://` ile açılan sayfalarda engeller. Sayfayı küçük bir yerel sunucu üzerinden açman gerekir. İki yol var:
+`index.html` dosyasına çift tıklayıp açmak **çalışmaz**. Sebep: model işlemleri bir "module worker" içinde yürür ve tarayıcılar bunu `file://` ile açılan sayfalarda engeller. Sayfayı küçük bir yerel sunucu üzerinden açman gerekir. Üç yol var:
 
-**A) VS Code "Live Server" eklentisi (en kolayı)**
+**Windows ve Python varsa (en kolayı):** `dene.bat` dosyasına çift tıkla. Siteyi sadece bu bilgisayarda açan küçük bir sunucu başlatır; işin bitince siyah pencereyi kapat.
+
+**A) VS Code "Live Server" eklentisi**
 1. VS Code'da Extensions (Ctrl+Shift+X) → "Live Server" (Ritwick Dey) → Install.
 2. Proje klasörünü VS Code'da aç (File → Open Folder).
 3. `index.html` dosyasına sağ tıkla → **Open with Live Server**. Tarayıcı `http://127.0.0.1:5500` adresinde açılır.
@@ -74,7 +78,7 @@ Pages adresi `https://` olduğu için module worker sorunsuz çalışır.
 
 ## Testleri çalıştırma
 
-Saf mantık kısımları (zaman biçimi, kümeleme, kelime–konuşmacı eşleme) Node ile test edilir. Node 18 ya da üstü gerekir (`node --version` ile bak). Proje klasöründe:
+Saf mantık kısımları (zaman biçimi, kümeleme, kelime–konuşmacı eşleme, ses dalgası hesabı) Node ile test edilir. Node 18 ya da üstü gerekir (`node --version` ile bak). Proje klasöründe:
 
 ```
 npm test
@@ -100,11 +104,11 @@ Bu kısmı kendi bilgisayarında, Chrome ya da Edge'de, yerel sunucuyla (yukarı
 
 1. Sayfa açılıyor, dil "Türkçe", kalite "Dengeli" görünüyor.
 2. Videoyu seç, **Başlat**'a bas. "Modeller indiriliyor… %" yazısı çıkıyor ve yüzde ilerliyor.
-3. İndirme bitince aşama metinleri değişiyor, çubuk ilerlemeye devam ediyor.
+3. İndirme bitince aşama metinleri değişiyor, ses dalgası soldan sağa koyulaşıyor.
 4. Sonuçta en az iki farklı etiket (`Kişi 1`, `Kişi 2`) görünüyor ve genelde doğru kişide.
-5. Bir satıra tıklayınca video o saniyeye atlıyor ve oynuyor.
+5. Bir satıra ya da ses dalgasına tıklayınca video o saniyeye atlıyor ve oynuyor.
 6. `.srt` indir; dosya iniyor ve not defterinde açınca zamanlı, etiketli altyazı görünüyor.
-7. "Kişi sayısı" **Otomatik** iken iki kişilik videoda tam 2 etiket çıkıyor (`Kişi 1`, `Kişi 2`; `Kişi 3` yok).
+7. "Konuşan sayısı" **Bilmiyorum** iken iki kişilik videoda tam 2 etiket çıkıyor (`Kişi 1`, `Kişi 2`; `Kişi 3` yok).
 8. WebGPU'suz bir tarayıcıda (ör. Firefox) ya da ekran kartı olmayan bir bilgisayarda da sonuç geliyor ve altta "Kullanılan cihaz: İşlemci." yazıyor (daha yavaş olabilir).
 9. Kalite **En doğru** seçiliyken model ekran kartında yükleniyor: hata vermeden bitiyor ve altta "Kullanılan cihaz: GPU." yazıyor. ("Ekran kartı kullanılamadı, işlemciyle devam ediliyor…" çıkarsa bunu da not et.)
 
@@ -113,7 +117,8 @@ Bu kısmı kendi bilgisayarında, Chrome ya da Edge'de, yerel sunucuyla (yukarı
 ## Bilinen sınırlar
 
 - **Üst üste konuşma:** iki kişi aynı anda konuştuğunda o kısım atlanır ya da yanlış kişiye yazılabilir.
-- **Benzer sesler:** sesleri çok benzeyen kişiler (ör. iki erkek kardeş) tek kişi sayılabilir. "Kişi sayısı" listesinden doğru sayıyı seçmek yardımcı olur.
+- **Benzer sesler:** sesleri çok benzeyen kişiler (ör. iki erkek kardeş) tek kişi sayılabilir. "Konuşan sayısı" listesinden doğru sayıyı seçmek yardımcı olur.
+- **Tek kişilik kayıt:** kısa bir bölüm ayrı kişi sanılıp "Kişi 2" çıkabilir. "Konuşan sayısı"nı **1** seçersen herkes tek kişi sayılır.
 - **Uzun kayıtlar:** 1 saatten uzun dosyalarda tarayıcı belleği yetmeyebilir; uyarı çıkar ama engellenmez.
 - **Dosya boyutu:** 1,5 GB'tan büyük dosyalar hiç açılmaz (tamamı belleğe okunduğu için sekme çökebilir). Böyle bir videonun sesini ayrı bir MP3/M4A dosyasına çıkarıp onu yükle.
 - **Ekran kartı yoksa yavaş:** WebGPU yoksa (ya da ekran kartı hata verirse) işlem işlemcide yapılır. Chrome ve Edge'de işlemcinin birden çok çekirdeği kullanılır (aşağıdaki "Çok çekirdek" bölümü); Safari, Firefox ve iPhone/iPad'deki tüm tarayıcılarda tek çekirdek kullanılır. Uzun videolarda bu yine de yavaş olabilir.

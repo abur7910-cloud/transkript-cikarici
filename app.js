@@ -8,6 +8,9 @@
 //   4) Metne dökme sürerken worker ara metin yollar → soluk, konuşmacısız gösterilir.
 //   5) Sonuç gelince satırlar çizilir; ad değiştirme, kopyalama, indirme açılır.
 //
+// Ses dalgası: ses çözülünce bir kez hesaplanır (lib/wave.js) ve canvas'a çizilir.
+// İş sürerken soldan sağa koyulaşır (ilerleme), bitince konuşana göre renklenir.
+//
 // Saklama (lib/store.js, IndexedDB): bitmiş sonuç (adlarla) ve yarım kalan ara
 // metin dosya adı+boyutuna göre saklanır. Aynı dosya yeniden seçilince
 // "Göster" düğmesiyle model çalıştırmadan geri getirilebilir.
@@ -25,6 +28,8 @@ import {
   clearPartial,
   longerPartial,
 } from "./lib/store.js";
+import { computeWave, columnSpeakers, speakerTotals, tickTimes, segmentAt } from "./lib/wave.js";
+import { ORNEK } from "./lib/ornek.js";
 
 // --- Sabitler ---------------------------------------------------------------
 
@@ -50,10 +55,17 @@ const WORKER_CRASH_ERROR =
 // Ara metin en fazla bu sıklıkla saklanır (tarayıcı diskini yormamak için).
 const PARTIAL_SAVE_MS = 10 * 1000;
 // Ara metnin üstündeki not: iş sürerken ve yarım kalmış (saklanmış) metinde.
-const LIVE_PARTIAL_NOTE = "Konuşmacılar en sonda belirlenecek.";
+const LIVE_PARTIAL_NOTE = "Kimin konuştuğu en sonda yazılacak.";
 const STORED_PARTIAL_NOTE =
   "Yarım kalan sonuç; konuşmacılar belirlenmedi. Tam sonuç için Başlat'a bas (baştan işlenir).";
 const SAVED_RESULT_TEXT = "Bu dosyanın önceki sonucu bulundu.";
+const STOPPED_TEXT = "Durduruldu.";
+const HINT_READY = "Başlat'a basınca metin burada görünür.";
+const HINT_RUNNING = "Metin, yazıya döküldükçe burada görünecek.";
+const PICK_TEXT = "ya da videoyu, ses kaydını buraya sürükle";
+
+const ARROW_SEEK_SEC = 5; // dalgada ok tuşu videoyu bu kadar saniye kaydırır
+const TICK_WIDTH_PX = 90; // dalganın altında iki zaman yazısı arasında en az bu kadar yer
 
 // --- Sayfa öğeleri ----------------------------------------------------------
 
@@ -68,6 +80,19 @@ const ui = {
   quality: $("quality"),
   speakers: $("speakers"),
   start: $("start"),
+  pick: $("pick"),
+  recName: $("rec-name"),
+  exports: $("exports"),
+  other: $("other"),
+  stop: $("stop"),
+  wave: $("wave"),
+  waveCanvas: $("wave-canvas"),
+  playhead: $("playhead"),
+  ticks: $("ticks"),
+  people: $("people-list"),
+  sampleOpen: $("sample-open"),
+  sampleCanvas: $("sample-canvas"),
+  sampleLines: $("sample-lines"),
   progress: $("progress"),
   stageText: $("stage-text"),
   percent: $("percent"),
@@ -84,7 +109,6 @@ const ui = {
   partialNote: $("partial-note"),
   partialText: $("partial-text"),
   segments: $("segments"),
-  actions: $("actions"),
   copy: $("copy"),
   copyStatus: $("copy-status"),
   downloadTxt: $("download-txt"),
@@ -112,6 +136,9 @@ const state = {
   resultKey: null, // ekrandaki sonucun saklama anahtarı (ad değişince yeniden saklanır)
   lastPartialSave: 0, // ara metnin en son saklandığı an (ms)
   savedOffer: null, // "Göster" düğmesinin getireceği kayıt: { key, kind, data }
+  sample: false, // ekrandaki sonuç açılıştaki örnek mi? (dosyası ve videosu yoktur)
+  wave: null, // ses dalgası: { min, max, duration } (bkz. lib/wave.js) ya da null
+  progress: 0, // dalganın ne kadarı koyu çizilsin (0..1)
 };
 
 let worker = null; // ilk "Başlat"ta oluşturulur
@@ -119,6 +146,27 @@ let worker = null; // ilk "Başlat"ta oluşturulur
 // da kütüphane yüklenememiştir; geldikten sonraki hata iş sırasında çökmedir.
 let workerStarted = false;
 let copiedTimer = null;
+
+// --- Sayfanın hâli ----------------------------------------------------------
+
+// Hangi bölümler görünsün? Karar burada, gizleme/gösterme style.css'te
+// (body[data-view] ve .when-… sınıfları).
+function updateView() {
+  let view = "bos";
+  if (state.running) view = "calisiyor";
+  else if (state.segments !== null) view = "bitti";
+  else if (state.file) view = "hazir";
+  const changed = document.body.dataset.view !== view;
+  document.body.dataset.view = view;
+  ui.recName.textContent = state.sample ? ORNEK.name : (state.file?.name ?? "");
+  ui.other.textContent = state.sample ? "Örneği kapat" : "Başka dosya";
+  ui.pick.textContent = state.file ? "Başka dosya seç" : "Dosya seç";
+  ui.fileName.textContent = state.file ? state.file.name : PICK_TEXT;
+  ui.transcriptHint.textContent = state.running ? HINT_RUNNING : HINT_READY;
+  ui.videoHint.hidden = !state.sample;
+  // Bölümler değişince dalganın genişliği de değişmiş olabilir.
+  if (changed) refreshWave();
+}
 
 // --- Mesaj kutusu -----------------------------------------------------------
 
@@ -180,6 +228,8 @@ ui.savedShow.addEventListener("click", () => {
   if (offer.kind === "result") {
     state.segments = offer.data.segments;
     state.names = { ...(offer.data.names ?? {}) };
+    // Eski sürümde saklanan sonuçlarda dalga yoktur; o zaman düz bloklar çizilir.
+    state.wave = offer.data.wave ?? null;
     state.resultKey = offer.key;
     state.partial = null;
   } else {
@@ -208,6 +258,7 @@ function persistResult() {
   saveResult(state.resultKey, {
     segments: state.segments,
     names: { ...state.names },
+    wave: state.wave,
     savedAt: Date.now(),
   });
 }
@@ -239,47 +290,62 @@ function selectFile(file) {
   }
 
   state.file = file;
+  state.sample = false;
   state.segments = null;
   state.names = {};
   state.partial = null;
   state.resultKey = null;
+  state.wave = null;
+  state.progress = 0;
   renderTranscript();
 
   // Önceki önizleme adresini serbest bırak (bellek sızmasın).
   if (state.videoUrl) URL.revokeObjectURL(state.videoUrl);
   state.videoUrl = URL.createObjectURL(file);
   ui.video.src = state.videoUrl;
-  ui.videoHint.hidden = true;
 
-  ui.fileName.textContent = file.name;
   ui.progress.hidden = true;
   ui.device.textContent = "";
   updateControls();
   checkSaved(file);
 }
 
-ui.file.addEventListener("change", () => selectFile(ui.file.files[0]));
+ui.file.addEventListener("change", () => {
+  const file = ui.file.files[0];
+  // Kutuyu boşalt: aynı dosya yeniden seçilince de "change" olayı gelsin.
+  ui.file.value = "";
+  selectFile(file);
+});
 
-// Sürükle-bırak: tarayıcının dosyayı kendisi açmasını engelle (preventDefault).
-ui.drop.addEventListener("dragover", (e) => {
+// "Başka dosya" (sonuç ekranında) dosya seçiciyi açar; örnekteyken örneği kapatır.
+ui.other.addEventListener("click", () => {
+  if (state.sample) closeSample();
+  else ui.file.click();
+});
+
+// Sürükle-bırak: dosya sayfanın neresine bırakılırsa bırakılsın alınır (sonuç
+// ekranında bırakma alanı görünmez). preventDefault olmazsa tarayıcı dosyayı
+// kendisi açar ve sayfadan çıkar.
+window.addEventListener("dragover", (e) => {
   e.preventDefault();
   if (!state.running) ui.drop.classList.add("over");
 });
-ui.drop.addEventListener("dragleave", () => ui.drop.classList.remove("over"));
-ui.drop.addEventListener("drop", (e) => {
+window.addEventListener("dragleave", (e) => {
+  // relatedTarget boşsa imleç pencereden çıkmıştır.
+  if (!e.relatedTarget) ui.drop.classList.remove("over");
+});
+window.addEventListener("drop", (e) => {
   e.preventDefault();
   ui.drop.classList.remove("over");
-  selectFile(e.dataTransfer.files[0]);
+  selectFile(e.dataTransfer?.files[0]);
 });
-// Alanın dışına bırakılan dosya sayfayı terk ettirmesin.
-window.addEventListener("dragover", (e) => e.preventDefault());
-window.addEventListener("drop", (e) => e.preventDefault());
 
 // Düğmelerin açık/kapalı durumunu tek yerden ayarlar.
 function updateControls() {
   ui.start.disabled = !state.file || state.running;
   ui.file.disabled = state.running; // çalışırken dosya değiştirilmesin
   ui.drop.classList.toggle("disabled", state.running);
+  updateView();
 }
 
 // --- Ses çözme --------------------------------------------------------------
@@ -326,8 +392,13 @@ function isMemoryError(err) {
 // Worker'ın metni yüzdeyi zaten içerebilir ("… %44"); yüzdeyi ayrı gösterdiğimiz
 // için metnin sonundaki yüzdeyi atarız.
 // eta: kalan süre (sn); null ise "~N dk kaldı" gizlenir.
-function showProgress(text, progress, eta = null) {
+// stage: worker'ın adımı. Model inerken ("download") çubuk görünür; sonraki
+// adımlarda çubuğun işini ses dalgasının koyulaşması görür.
+function showProgress(text, progress, eta = null, stage = "download") {
   ui.progress.hidden = false;
+  ui.bar.hidden = stage !== "download";
+  state.progress = stage === "download" ? 0 : (progress ?? 0);
+  drawMainWave();
   ui.stageText.textContent = text.replace(/\s*%\d+$/, "");
   const remaining = etaText(eta);
   ui.eta.textContent = remaining;
@@ -383,7 +454,7 @@ function handleWorkerMessage(msg) {
   if (msg.runId !== undefined && msg.runId !== state.runId) return;
   if (msg.type === "status") {
     // İlerleme bilinmiyorsa (null) çubuk belirsiz (kayan) gösterilir.
-    showProgress(msg.text, msg.progress ?? null, msg.eta ?? null);
+    showProgress(msg.text, msg.progress ?? null, msg.eta ?? null, msg.stage);
   } else if (msg.type === "partial") {
     // Ara metin: o ana kadarki tüm metin gelir, eskisinin yerine geçer.
     state.partial = { text: msg.text, upTo: msg.upTo, stored: false };
@@ -396,11 +467,14 @@ function handleWorkerMessage(msg) {
     state.partial = null; // asıl sonuç ara metnin yerine geçer
     state.partialToSave = null;
     state.resultKey = state.runKey;
-    showProgress("Tamamlandı.", 1);
+    showProgress("Tamamlandı.", 1, null, "done");
     // İşlemcide birden çok çekirdek kullanıldıysa sayısı da yazılır.
     ui.device.textContent = deviceText(msg.device, msg.threads);
+    // Klavye odağı Durdur düğmesindeyse düğme kaybolunca odak da kaybolmasın.
+    const hadFocus = document.activeElement === ui.stop;
     finishRun();
     renderTranscript();
+    if (hadFocus) ui.recName.focus();
     // Sonucu sakla; yarım kalan ara metne artık gerek yok.
     persistResult();
     if (state.runKey) clearPartial(state.runKey);
@@ -433,7 +507,10 @@ async function start() {
   state.partial = null;
   state.partialToSave = null;
   state.resultKey = null;
-  state.runId++; // yeni iş: eski işlerin geç gelen mesajları yok sayılır
+  state.sample = false;
+  state.wave = null;
+  state.progress = 0;
+  const runId = ++state.runId; // yeni iş: eski işlerin geç gelen mesajları yok sayılır
   state.runKey = storeKey(state.file);
   state.lastPartialSave = 0;
   hideSavedOffer();
@@ -448,17 +525,21 @@ async function start() {
     return;
   }
   showProgress("Ses hazırlanıyor…", null);
+  ui.stop.focus(); // Başlat düğmesi kayboldu; odak yerine gelen düğmeye geçsin
 
   let audio;
   try {
     audio = await decodeAudio(state.file);
   } catch (err) {
+    if (runId !== state.runId) return; // bu arada Durdur'a basılmış
     finishRun();
     ui.progress.hidden = true;
     // Bellek yetmediyse dosya bozuk değildir; kullanıcıya doğru sebebi söyle.
     showNotice(isMemoryError(err) ? MEMORY_ERROR : DECODE_ERROR, true);
     return;
   }
+  // Ses çözülürken Durdur'a basıldıysa (ya da başka iş başladıysa) burada bırak.
+  if (runId !== state.runId) return;
   if (audio.length === 0) {
     finishRun();
     ui.progress.hidden = true;
@@ -466,6 +547,9 @@ async function start() {
     return;
   }
   if (audio.length / SAMPLE_RATE > LONG_AUDIO_SEC) showNotice(LONG_WARNING);
+  // Dalgayı ŞİMDİ hesapla: ses birazdan worker'a devredilecek ve burada kalmayacak.
+  state.wave = computeWave(audio, SAMPLE_RATE);
+  refreshWave();
 
   const numSpeakers = ui.speakers.value ? Number(ui.speakers.value) : null;
   // Son parametre "transfer listesi": ses kopyalanmadan worker'a devredilir (hızlı).
@@ -474,7 +558,7 @@ async function start() {
     getWorker().postMessage(
       {
         type: "run",
-        runId: state.runId,
+        runId,
         audio,
         language: ui.language.value,
         quality: ui.quality.value,
@@ -490,6 +574,229 @@ async function start() {
 }
 
 ui.start.addEventListener("click", start);
+
+// "Durdur": worker'ı kapatır. O ana kadarki metin (konuşmacısız) ekranda kalır
+// ve saklanır. Modeller tarayıcının önbelleğindedir; sonraki Başlat'ta yeniden
+// inmez, sadece yeniden belleğe yüklenir.
+ui.stop.addEventListener("click", () => {
+  if (!state.running) return;
+  state.runId++; // yolda olan mesajlar ve süren ses çözme yok sayılsın
+  worker?.terminate();
+  worker = null;
+  keepPartialAfterFailure();
+  finishRun();
+  ui.progress.hidden = true;
+  showNotice(STOPPED_TEXT);
+  ui.start.focus();
+});
+
+// --- Ses dalgası ------------------------------------------------------------
+
+// style.css'teki renk değişkenini okur (canvas var(--…) yazımını anlamaz).
+const cssColor = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const speakerColor = (speaker) => cssColor(`--c${speaker % SPEAKER_COLORS}`);
+
+// Kaydın süresi (sn): dalgadan; dalga yoksa (eski saklanmış sonuç) videodan ya
+// da son satırın bitişinden.
+function recordDuration() {
+  if (state.wave?.duration > 0) return state.wave.duration;
+  const lastEnd = Math.max(0, ...(state.segments ?? []).map((s) => s.end));
+  const video = ui.video.duration;
+  return Number.isFinite(video) && video > lastEnd ? video : lastEnd;
+}
+
+// Dalgayı canvas'a çizer. colorAt(oran): o noktanın rengi (oran 0..1).
+// wave yoksa heightAt ile düz bloklar çizilir.
+function drawWave(canvas, wave, colorAt, heightAt = () => 2) {
+  const ratio = window.devicePixelRatio || 1;
+  const width = Math.round(canvas.clientWidth * ratio);
+  const height = Math.round(canvas.clientHeight * ratio);
+  if (width === 0 || height === 0) return; // gizliyken çizilecek yer yok
+  canvas.width = width; // genişliği yazmak canvas'ı da temizler
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  const middle = height / 2;
+  const unit = (middle * 0.94) / 100; // 100 = en yüksek ses, kenarda az pay kalsın
+  const line = Math.max(1, Math.round(ratio)); // çizgi kalınlığı: 1 ekran noktası
+  for (let x = 0; x < width; x += line) {
+    const at = (x + line / 2) / width;
+    let top = heightAt(at);
+    let bottom = -top;
+    if (wave) {
+      // Bu noktaya denk gelen sütunların en yükseği ve en düşüğü.
+      const n = wave.max.length;
+      const from = Math.min(n - 1, Math.floor((x / width) * n));
+      const to = Math.max(from + 1, Math.min(n, Math.ceil(((x + line) / width) * n)));
+      top = -Infinity;
+      bottom = Infinity;
+      for (let i = from; i < to; i++) {
+        top = Math.max(top, wave.max[i]);
+        bottom = Math.min(bottom, wave.min[i]);
+      }
+    }
+    const y1 = middle - top * unit;
+    const y2 = middle - bottom * unit;
+    ctx.fillStyle = colorAt(at);
+    ctx.fillRect(x, y1, line, Math.max(line, y2 - y1));
+  }
+}
+
+// Sütun → konuşan rengi. Önce bir kez hesaplanır ki çizerken satır aranmasın.
+function speakerColorAt(segments, duration) {
+  const columns = 2000;
+  const who = columnSpeakers(segments, columns, duration);
+  const quiet = cssColor("--wave-quiet");
+  const colors = new Map();
+  for (const s of new Set(who)) colors.set(s, s === null ? quiet : speakerColor(s));
+  const at = (x) => who[Math.min(columns - 1, Math.floor(x * columns))];
+  return { color: (x) => colors.get(at(x)), speaker: at };
+}
+
+function drawMainWave() {
+  if (state.segments !== null) {
+    const { color, speaker } = speakerColorAt(state.segments, recordDuration());
+    drawWave(ui.waveCanvas, state.wave, color, (x) => (speaker(x) === null ? 1 : 45));
+    return;
+  }
+  const idle = cssColor("--wave-idle");
+  const done = cssColor("--wave-done");
+  drawWave(ui.waveCanvas, state.wave, (x) => (x < state.progress ? done : idle));
+}
+
+// Dalgayı, altındaki zamanları ve oynatma çizgisini baştan kurar.
+function refreshWave() {
+  drawMainWave();
+  const duration = recordDuration();
+  const width = ui.ticks.clientWidth;
+  ui.ticks.replaceChildren(
+    ...tickTimes(duration, Math.floor(width / TICK_WIDTH_PX)).map((t) => {
+      const span = document.createElement("span");
+      span.textContent = formatClock(t);
+      // Sona çok yakın yazı sağdan taşmasın: sağ kenarını hizala.
+      const left = (t / duration) * 100;
+      if (width * (1 - t / duration) < TICK_WIDTH_PX / 2) span.style.right = `${100 - left}%`;
+      else span.style.left = `${left}%`;
+      return span;
+    }),
+  );
+  // Sonuç ekrandaysa ve oynatılacak bir şey varsa dalga bir kaydırma çubuğu gibi çalışır.
+  const seekable = state.segments !== null && !state.sample && duration > 0;
+  if (seekable) {
+    ui.wave.tabIndex = 0;
+    ui.wave.setAttribute("role", "slider");
+    ui.wave.setAttribute("aria-label", "Kayıtta konum");
+    ui.wave.setAttribute("aria-valuemin", "0");
+    ui.wave.setAttribute("aria-valuemax", String(Math.round(duration)));
+  } else {
+    for (const name of ["tabindex", "role", "aria-label", "aria-valuemin", "aria-valuemax", "aria-valuenow", "aria-valuetext"]) {
+      ui.wave.removeAttribute(name);
+    }
+  }
+  ui.playhead.hidden = !seekable;
+  updatePlayhead();
+}
+
+// Oynatma çizgisini ve o an söylenen satırı videonun zamanına göre ayarlar.
+function updatePlayhead() {
+  if (ui.playhead.hidden) return;
+  const time = ui.video.currentTime || 0;
+  const duration = recordDuration();
+  ui.playhead.style.left = `${Math.min(100, (time / duration) * 100)}%`;
+  ui.wave.setAttribute("aria-valuenow", String(Math.round(time)));
+  ui.wave.setAttribute("aria-valuetext", formatClock(time));
+  // Video hiç oynatılmadıysa satır işaretleme (0. saniyede kimse konuşmuyor olabilir).
+  const index = segmentAt(state.segments, time);
+  const old = ui.segments.querySelector(".segment.now");
+  const now = index < 0 ? null : ui.segments.children[index];
+  if (old === now) return;
+  old?.classList.remove("now");
+  now?.classList.add("now");
+}
+
+// Video oynarken çizgi akıcı kaysın: her ekran karesinde bir güncelle.
+// ("timeupdate" olayı saniyede yalnızca ~4 kez gelir.)
+function followVideo() {
+  updatePlayhead();
+  if (!ui.video.paused && !ui.video.ended) requestAnimationFrame(followVideo);
+}
+ui.video.addEventListener("play", followVideo);
+for (const name of ["seeked", "pause", "loadedmetadata"]) ui.video.addEventListener(name, updatePlayhead);
+
+ui.wave.addEventListener("click", (e) => {
+  if (ui.playhead.hidden) return;
+  const box = ui.wave.getBoundingClientRect();
+  seek(((e.clientX - box.left) / box.width) * recordDuration());
+});
+ui.wave.addEventListener("keydown", (e) => {
+  if (ui.playhead.hidden) return;
+  const step = { ArrowRight: ARROW_SEEK_SEC, ArrowUp: ARROW_SEEK_SEC, ArrowLeft: -ARROW_SEEK_SEC, ArrowDown: -ARROW_SEEK_SEC }[e.key];
+  if (!step) return;
+  e.preventDefault(); // ok tuşu sayfayı kaydırmasın
+  const time = ui.video.currentTime + step;
+  ui.video.currentTime = Math.min(recordDuration(), Math.max(0, time));
+});
+
+// Pencere daralıp genişleyince dalgalar yeni genişliğe göre çizilsin.
+const waveObserver = new ResizeObserver(() => {
+  refreshWave();
+  drawSampleWave();
+});
+waveObserver.observe(ui.wave);
+waveObserver.observe(ui.sampleCanvas);
+
+// --- Örnek ------------------------------------------------------------------
+
+const SAMPLE_LINES = 4; // açılışta örneğin ilk kaç satırı görünsün
+
+function drawSampleWave() {
+  // Açılışta sadece ilk satırların geçtiği kadarını çiz ki dalga ile yazı eşleşsin.
+  const until = ORNEK.segments[SAMPLE_LINES].start;
+  const columns = Math.round((until / ORNEK.wave.duration) * ORNEK.wave.max.length);
+  const wave = { min: ORNEK.wave.min.slice(0, columns), max: ORNEK.wave.max.slice(0, columns) };
+  drawWave(ui.sampleCanvas, wave, speakerColorAt(ORNEK.segments, until).color);
+}
+
+function renderSampleLines() {
+  for (const seg of ORNEK.segments.slice(0, SAMPLE_LINES)) {
+    const li = document.createElement("li");
+    li.className = `segment sp-${seg.speaker % SPEAKER_COLORS}`;
+    for (const [cls, value] of [
+      ["time", formatClock(seg.start)],
+      ["name", ORNEK.names[seg.speaker] ?? `Kişi ${seg.speaker + 1}`],
+      ["text", seg.text],
+    ]) {
+      const span = document.createElement("span");
+      span.className = cls;
+      span.textContent = value;
+      li.append(span);
+    }
+    ui.sampleLines.append(li);
+  }
+}
+
+// Örneği, gerçek bir sonuçmuş gibi aynı ekranda açar (model çalışmaz, saklanmaz).
+ui.sampleOpen.addEventListener("click", () => {
+  if (state.running || state.file) return;
+  clearNotice();
+  state.sample = true;
+  state.segments = ORNEK.segments;
+  state.names = { ...ORNEK.names };
+  state.wave = ORNEK.wave;
+  state.resultKey = null;
+  ui.device.textContent = "";
+  renderTranscript();
+  window.scrollTo(0, 0);
+  ui.recName.focus();
+});
+
+function closeSample() {
+  state.sample = false;
+  state.segments = null;
+  state.names = {};
+  state.wave = null;
+  renderTranscript();
+  ui.sampleOpen.focus();
+}
 
 // --- Transkripti çizme ------------------------------------------------------
 
@@ -514,7 +821,11 @@ function renderTranscript() {
   ui.segments.replaceChildren(); // eski satırları sil
   const segs = state.segments;
   renderPartial(); // ara metin ve ipucu satırı
-  ui.actions.hidden = !segs || segs.length === 0;
+  // Hiç konuşma yoksa kopyalanacak, indirilecek ya da adlandırılacak bir şey de yok.
+  ui.exports.hidden = !segs || segs.length === 0;
+  updateView();
+  renderPeople();
+  refreshWave();
   if (!segs) return;
 
   if (segs.length === 0) {
@@ -535,7 +846,7 @@ function renderTranscript() {
     const time = document.createElement("button");
     time.type = "button";
     time.className = "time";
-    time.textContent = `[${formatClock(seg.start)}]`;
+    time.textContent = formatClock(seg.start);
     time.setAttribute("aria-label", `${formatClock(seg.start)} anına git`);
 
     const name = document.createElement("button");
@@ -560,6 +871,49 @@ function renderTranscript() {
     });
     ui.segments.append(li);
   });
+  updatePlayhead();
+}
+
+// "Konuşanlar" listesi: her kişi için renk, ad kutusu ve toplam konuşma süresi.
+function renderPeople() {
+  const people = speakerTotals(state.segments);
+  ui.people.parentElement.hidden = people.length === 0;
+  ui.people.replaceChildren(
+    ...people.map(({ speaker, seconds }) => {
+      const row = document.createElement("label");
+      row.className = `person sp-${speaker % SPEAKER_COLORS}`;
+      const color = document.createElement("i");
+      const input = document.createElement("input");
+      input.type = "text";
+      input.dataset.speaker = speaker;
+      input.value = state.names[speaker] ?? "";
+      input.placeholder = `Kişi ${speaker + 1}`; // boş bırakılırsa bu ad kullanılır
+      input.setAttribute("aria-label", `Kişi ${speaker + 1} için ad`);
+      // Yazdıkça metindeki adlar da değişsin; kutudan çıkınca saklansın.
+      input.addEventListener("input", () => {
+        const value = input.value.trim();
+        if (value) state.names[speaker] = value;
+        else delete state.names[speaker];
+        refreshNames();
+      });
+      input.addEventListener("change", persistResult);
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") input.blur();
+      });
+      const time = document.createElement("span");
+      time.textContent = durationText(seconds);
+      row.append(color, input, time);
+      return row;
+    }),
+  );
+}
+
+// 41.3 → "41 sn", 134 → "2 dk 14 sn"
+function durationText(seconds) {
+  const total = Math.max(1, Math.round(seconds));
+  if (total < 60) return `${total} sn`;
+  const rest = total % 60;
+  return `${Math.floor(total / 60)} dk${rest ? ` ${rest} sn` : ""}`;
 }
 
 // Satıra tıklayınca videoyu o saniyeye götürüp oynat.
@@ -579,6 +933,11 @@ function refreshNames() {
   for (const button of ui.segments.querySelectorAll(".segment .name")) {
     const seg = state.segments?.[button.closest(".segment").dataset.index];
     if (seg) button.textContent = speakerName(seg.speaker);
+  }
+  // Ad satırdan değiştirildiyse "Konuşanlar" kutusu da güncellensin
+  // (kullanıcının o an yazdığı kutuya dokunma: imleç yerinden oynar).
+  for (const input of ui.people.querySelectorAll("input")) {
+    if (input !== document.activeElement) input.value = state.names[input.dataset.speaker] ?? "";
   }
 }
 
@@ -720,7 +1079,8 @@ function download(text, extension, mimeType) {
   const a = document.createElement("a");
   a.href = url;
   // "toplanti.mp4" → "toplanti-transkript.txt"
-  const base = state.file.name.replace(/\.[^.]+$/, "") || "video";
+  // Örnekte dosya yoktur; onun adı "ornek" olsun.
+  const base = state.file ? state.file.name.replace(/\.[^.]+$/, "") || "video" : "ornek";
   a.download = `${base}-transkript.${extension}`;
   document.body.append(a);
   a.click();
@@ -735,3 +1095,9 @@ ui.downloadTxt.addEventListener("click", () =>
 ui.downloadSrt.addEventListener("click", () =>
   download(toSrt(state.segments, state.names), "srt", "application/x-subrip"),
 );
+
+// --- İlk çizim --------------------------------------------------------------
+
+renderSampleLines();
+updateControls();
+drawSampleWave();
